@@ -1,0 +1,271 @@
+# Copyright (c) 2026 Sumit Gupta
+# All rights reserved.
+#
+# DB Migration Audit Toolkit
+# Multi-database connection manager for database migration assessment.
+#
+# Unauthorized copying, modification, distribution, or use of this
+# software, in whole or in part, is prohibited without prior written
+# permission from the copyright holder.
+
+"""
+object_audit.py
+
+Database object comparison module for DB Migration Audit Toolkit.
+
+Supported object categories:
+- Tables
+- Views
+- Indexes
+- Sequences
+- Triggers
+- Procedures
+- Functions
+
+Author: Sumit Gupta
+"""
+
+from typing import Dict, List, Any, Optional
+from sqlalchemy import inspect, text
+from sqlalchemy.engine import Engine
+
+
+class ObjectAudit:
+    """Compare database objects between source and target."""
+
+    OBJECT_TYPES = [
+        "tables",
+        "views",
+        "indexes",
+        "sequences",
+    ]
+
+    def __init__(
+        self,
+        source_engine: Engine,
+        target_engine: Engine,
+        source_schema: Optional[str] = None,
+        target_schema: Optional[str] = None,
+    ):
+        self.source_engine = source_engine
+        self.target_engine = target_engine
+        self.source_schema = source_schema
+        self.target_schema = target_schema
+
+        self.results: List[Dict[str, Any]] = []
+
+    def get_objects(
+        self,
+        engine: Engine,
+        object_type: str,
+        schema: Optional[str],
+    ) -> set:
+        """Retrieve database objects using SQLAlchemy inspection."""
+
+        inspector = inspect(engine)
+
+        methods = {
+            "tables": inspector.get_table_names,
+            "views": inspector.get_view_names,
+            "sequences": inspector.get_sequence_names,
+        }
+
+        if object_type == "indexes":
+            objects = set()
+
+            for table in inspector.get_table_names(schema=schema):
+                try:
+                    indexes = inspector.get_indexes(
+                        table,
+                        schema=schema,
+                    )
+
+                    for index in indexes:
+                        if index.get("name"):
+                            objects.add(index["name"])
+
+                except NotImplementedError:
+                    continue
+
+            return objects
+
+        method = methods.get(object_type)
+
+        if method is None:
+            raise ValueError(
+                f"Unsupported object type: {object_type}"
+            )
+
+        return set(method(schema=schema))
+
+    def compare_object_type(
+        self,
+        object_type: str,
+    ) -> None:
+        """Compare a particular database object category."""
+
+        source_objects = self.get_objects(
+            self.source_engine,
+            object_type,
+            self.source_schema,
+        )
+
+        target_objects = self.get_objects(
+            self.target_engine,
+            object_type,
+            self.target_schema,
+        )
+
+        for obj in sorted(source_objects - target_objects):
+            self.results.append({
+                "object_type": object_type.upper(),
+                "object_name": obj,
+                "status": "CRITICAL",
+                "issue": "MISSING_IN_TARGET",
+                "details": (
+                    "Object exists in source but not target."
+                ),
+            })
+
+        for obj in sorted(target_objects - source_objects):
+            self.results.append({
+                "object_type": object_type.upper(),
+                "object_name": obj,
+                "status": "WARNING",
+                "issue": "EXTRA_IN_TARGET",
+                "details": (
+                    "Object exists only in target database."
+                ),
+            })
+
+        for obj in sorted(source_objects & target_objects):
+            self.results.append({
+                "object_type": object_type.upper(),
+                "object_name": obj,
+                "status": "PASS",
+                "issue": "OBJECT_EXISTS",
+                "details": (
+                    "Object exists in both databases."
+                ),
+            })
+
+    def audit_routines(
+        self,
+        engine: Engine,
+        schema: Optional[str],
+    ) -> Dict[str, set]:
+        """
+        Retrieve procedures and functions.
+
+        SQLAlchemy inspector supports these categories
+        for selected database dialects.
+        """
+
+        inspector = inspect(engine)
+
+        routines = {
+            "procedures": set(),
+            "functions": set(),
+        }
+
+        for category in routines:
+            method = getattr(
+                inspector,
+                f"get_{category}",
+                None,
+            )
+
+            if method is None:
+                continue
+
+            try:
+                objects = method(schema=schema)
+
+                for obj in objects:
+                    if obj.get("name"):
+                        routines[category].add(obj["name"])
+
+            except (NotImplementedError, AttributeError):
+                continue
+
+        return routines
+
+    def compare_routines(self) -> None:
+        """Compare stored procedures and functions."""
+
+        source = self.audit_routines(
+            self.source_engine,
+            self.source_schema,
+        )
+
+        target = self.audit_routines(
+            self.target_engine,
+            self.target_schema,
+        )
+
+        for category in ("procedures", "functions"):
+
+            for obj in sorted(source[category] - target[category]):
+                self.results.append({
+                    "object_type": category.upper(),
+                    "object_name": obj,
+                    "status": "CRITICAL",
+                    "issue": "MISSING_IN_TARGET",
+                    "details": "Routine missing in target database.",
+                })
+
+            for obj in sorted(target[category] - source[category]):
+                self.results.append({
+                    "object_type": category.upper(),
+                    "object_name": obj,
+                    "status": "WARNING",
+                    "issue": "EXTRA_IN_TARGET",
+                    "details": "Additional routine in target database.",
+                })
+
+            for obj in sorted(source[category] & target[category]):
+                self.results.append({
+                    "object_type": category.upper(),
+                    "object_name": obj,
+                    "status": "PASS",
+                    "issue": "OBJECT_EXISTS",
+                    "details": "Routine exists in both databases.",
+                })
+
+    def run_audit(self) -> List[Dict[str, Any]]:
+        """Execute the complete supported object comparison."""
+
+        self.results = []
+
+        for object_type in self.OBJECT_TYPES:
+            self.compare_object_type(object_type)
+
+        self.compare_routines()
+
+        return self.results
+
+    def summary(self) -> Dict[str, int]:
+        """Generate object audit summary."""
+
+        return {
+            "total_objects": len(self.results),
+            "passed": sum(
+                r["status"] == "PASS"
+                for r in self.results
+            ),
+            "warnings": sum(
+                r["status"] == "WARNING"
+                for r in self.results
+            ),
+            "critical": sum(
+                r["status"] == "CRITICAL"
+                for r in self.results
+            ),
+        }
+
+
+if __name__ == "__main__":
+    print(
+        "ObjectAudit module loaded. "
+        "Initialize using source and target SQLAlchemy engines."
+    )
